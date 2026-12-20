@@ -419,7 +419,8 @@ def _resolve_extra_pr_actions(koan_root: str, config: dict) -> FrozenSet[str]:
 
         return get_pr_event_review_webhook_actions(config, load_projects_config(koan_root))
     except Exception as e:
-        log.debug("Webhook: could not resolve PR-event review actions: %s", e)
+        log.warning("Webhook: could not resolve PR-event review actions (%s); "
+                    "PR events will not force a poll until the bridge restarts", e)
         return frozenset()
 
 

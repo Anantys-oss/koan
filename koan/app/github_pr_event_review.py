@@ -52,6 +52,8 @@ _PR_LIST_LIMIT = 100
 
 # Repos whose last fetch failed: warn once per failure streak, not every poll.
 _failing_repos: set = set()
+# Repos whose seed could not be persisted: same once-per-streak warning.
+_seed_failing_repos: set = set()
 # Set once the "enabled but prerequisites missing" warning has been logged.
 _warned_missing_prereqs = False
 
@@ -74,9 +76,34 @@ def _throttle_key(repo_slug: str) -> str:
     return f"pr_event:{repo_slug}"
 
 
-def _dedup_key(repo_slug: str, pr: dict, on_push: bool) -> str:
-    head = str(pr.get("headRefOid") or "") if on_push else "first"
-    return f"pr_event_review:{repo_slug}#{pr.get('number')}:{head}"
+def _head_key(repo_slug: str, pr: dict) -> str:
+    return f"pr_event_review:{repo_slug}#{pr.get('number')}:{pr.get('headRefOid') or ''}"
+
+
+def _first_key(repo_slug: str, pr: dict) -> str:
+    return f"pr_event_review:{repo_slug}#{pr.get('number')}:first"
+
+
+def _is_handled(ctx: _ScanContext, repo_slug: str, pr: dict,
+                on_push: bool) -> bool:
+    """True when this head (or, without ``on_push``, this PR) was handled."""
+    from app.github_notification_tracker import is_thread_tracked
+
+    if is_thread_tracked(ctx.tracker_dir, _head_key(repo_slug, pr)):
+        return True
+    return not on_push and is_thread_tracked(ctx.tracker_dir,
+                                             _first_key(repo_slug, pr))
+
+
+def _mark_handled(ctx: _ScanContext, repo_slug: str, pr: dict) -> bool:
+    """Track both keys whatever ``on_push`` is now, so flipping it later
+    never re-queues a head this scan already handled. False on a write error.
+    """
+    from app.github_notification_tracker import track_thread
+
+    head_ok = track_thread(ctx.tracker_dir, _head_key(repo_slug, pr))
+    first_ok = track_thread(ctx.tracker_dir, _first_key(repo_slug, pr))
+    return head_ok and first_ok
 
 
 def _fetch_open_prs(repo_slug: str) -> Optional[List[dict]]:
@@ -164,18 +191,27 @@ def _skip_reason(pr: dict, review_cfg: dict, ctx: _ScanContext,
     return ""
 
 
-def _not_before(ctx: _ScanContext, repo_slug: str) -> Optional[float]:
-    """Earliest ``updatedAt`` that counts; ``None`` on the seeding pass."""
-    from app.github_notification_tracker import (
-        get_pr_event_seeded_at,
-        mark_pr_event_seeded,
-    )
+def _seed_repo(repo_slug: str, prs: List[dict], review_cfg: dict,
+               ctx: _ScanContext, fetched_at: float) -> None:
+    """Seeding pass: baseline the open PRs, queue nothing.
 
-    seeded_at = get_pr_event_seeded_at(ctx.tracker_dir, repo_slug)
-    if seeded_at is None:
-        mark_pr_event_seeded(ctx.tracker_dir, repo_slug)
-        return None
-    return max(seeded_at, time.time() - ctx.max_age_hours * 3600)
+    The seed is the fetch start, never later than the snapshot it
+    baselines, so a push landing after ``gh pr list`` returned is still
+    newer than the seed and gets reviewed on the next scan.
+    """
+    from app.github_notification_tracker import mark_pr_event_seeded
+
+    if not mark_pr_event_seeded(ctx.tracker_dir, repo_slug, at=fetched_at):
+        level = logging.DEBUG if repo_slug in _seed_failing_repos else logging.WARNING
+        _seed_failing_repos.add(repo_slug)
+        log.log(level, "PR-event review: could not record the seed for %s; "
+                "nothing is queued for it until it is (retried every poll)",
+                repo_slug)
+        return
+    _seed_failing_repos.discard(repo_slug)
+    _track_seed_heads(repo_slug, prs, review_cfg, ctx)
+    log.info("PR-event review: seeded %s — only PRs updated from now on count",
+             repo_slug)
 
 
 def _track_seed_heads(repo_slug: str, prs: List[dict], review_cfg: dict,
@@ -187,19 +223,15 @@ def _track_seed_heads(repo_slug: str, prs: List[dict], review_cfg: dict,
     Drafts and paused PRs stay untracked: their "ready for review" or
     unpause is a real event that must still queue a review.
     """
-    from app.github_notification_tracker import track_thread
-
     for pr in prs:
         if not (pr.get("number") and pr.get("headRefOid")):
             continue
         if _held_reason(pr, review_cfg, ctx):
             continue
-        track_thread(ctx.tracker_dir,
-                     _dedup_key(repo_slug, pr, review_cfg["on_push"]))
+        _mark_handled(ctx, repo_slug, pr)
 
 
-def _deferred_or_handled(pr: dict, repo_slug: str, key: str,
-                         ctx: _ScanContext) -> bool:
+def _deferred_or_handled(pr: dict, repo_slug: str, ctx: _ScanContext) -> bool:
     """True when this head needs no review from this scan right now.
 
     A head the requested-review scan already queued is consumed (tracked)
@@ -209,28 +241,27 @@ def _deferred_or_handled(pr: dict, repo_slug: str, key: str,
     from app.github_notification_tracker import (
         is_review_on_cooldown,
         is_thread_tracked,
-        track_thread,
     )
 
     # Same key format as github_command_handler.scan_requested_review_missions.
     request_key = f"review_scan:{repo_slug}#{pr['number']}:{pr['headRefOid']}"
     if is_thread_tracked(ctx.tracker_dir, request_key):
-        track_thread(ctx.tracker_dir, key)
+        _mark_handled(ctx, repo_slug, pr)
         return True
     owner, repo = repo_slug.split("/", 1)
     return is_review_on_cooldown(ctx.tracker_dir, owner, repo, str(pr["number"]))
 
 
 def _queue_pr_review(pr: dict, project_name: str, repo_slug: str,
-                     key: str, ctx: _ScanContext) -> bool:
+                     ctx: _ScanContext) -> bool:
     """Queue ``/review`` for one authorized candidate. True when inserted."""
-    from app.github_notification_tracker import set_review_cooldown, track_thread
+    from app.github_notification_tracker import set_review_cooldown
     from app.utils import insert_pending_mission
 
     owner, repo = repo_slug.split("/", 1)
     number, web_url = str(pr["number"]), str(pr["url"])
     if _active_mission_exists_for_url(ctx.missions_path, web_url):
-        track_thread(ctx.tracker_dir, key)
+        _mark_handled(ctx, repo_slug, pr)
         return False
     try:
         inserted = insert_pending_mission(
@@ -239,7 +270,10 @@ def _queue_pr_review(pr: dict, project_name: str, repo_slug: str,
         log.warning("PR-event review: failed to insert mission for %s: %s",
                     web_url, exc)
         return False
-    track_thread(ctx.tracker_dir, key)
+    if not _mark_handled(ctx, repo_slug, pr):
+        log.warning("PR-event review: could not record head %s of %s as "
+                    "handled; it may be reviewed again after the cooldown",
+                    str(pr["headRefOid"])[:12], web_url)
     if inserted:
         set_review_cooldown(ctx.tracker_dir, owner, repo, number)
         log.info("PR-event review: queued /review for %s (head %s)",
@@ -248,17 +282,16 @@ def _queue_pr_review(pr: dict, project_name: str, repo_slug: str,
 
 
 def _process_repo(project_name: str, repo_slug: str, prs: List[dict],
-                  ctx: _ScanContext) -> int:
-    from app.github_notification_tracker import is_thread_tracked
+                  ctx: _ScanContext, fetched_at: float) -> int:
+    from app.github_notification_tracker import get_pr_event_seeded_at
 
     review_cfg = get_pr_event_review_config(
         ctx.config, project_name, ctx.projects_config)
-    not_before = _not_before(ctx, repo_slug)
-    if not_before is None:
-        _track_seed_heads(repo_slug, prs, review_cfg, ctx)
-        log.info("PR-event review: seeded %s — only PRs updated from now on count",
-                 repo_slug)
+    seeded_at = get_pr_event_seeded_at(ctx.tracker_dir, repo_slug)
+    if seeded_at is None:
+        _seed_repo(repo_slug, prs, review_cfg, ctx, fetched_at)
         return 0
+    not_before = max(seeded_at, time.time() - ctx.max_age_hours * 3600)
     owner, repo = repo_slug.split("/", 1)
     allowed = get_github_authorized_users(ctx.config, project_name, ctx.projects_config)
     queued = 0
@@ -272,17 +305,16 @@ def _process_repo(project_name: str, repo_slug: str, prs: List[dict],
             log.debug("PR-event review: skip %s#%s (%s)",
                       repo_slug, pr.get("number"), reason)
             continue
-        key = _dedup_key(repo_slug, pr, review_cfg["on_push"])
-        if is_thread_tracked(ctx.tracker_dir, key):
+        if _is_handled(ctx, repo_slug, pr, review_cfg["on_push"]):
             continue
-        if _deferred_or_handled(pr, repo_slug, key, ctx):
+        if _deferred_or_handled(pr, repo_slug, ctx):
             continue
         if not check_user_permission(owner, repo, pr["author"]["login"], allowed):
             # Also False on a permission-API error — the reason says so.
             log.debug("PR-event review: skip %s#%s (author not authorized "
                       "or permission check failed)", repo_slug, pr["number"])
             continue
-        if _queue_pr_review(pr, project_name, repo_slug, key, ctx):
+        if _queue_pr_review(pr, project_name, repo_slug, ctx):
             queued += 1
     return queued
 
@@ -342,8 +374,11 @@ def _due_repos(ctx: _ScanContext, force: bool) -> List[Tuple[str, str]]:
     )
 
     enabled = _enabled_repos(ctx)
-    # Forget seeds of repos no longer enabled, so re-enabling re-seeds.
-    prune_pr_event_seeds(ctx.tracker_dir, {slug for _, slug, _ in enabled})
+    # Forget seeds of repos no longer enabled, so re-enabling re-seeds. An
+    # empty projects config (failed or mid-save load) is not "all disabled":
+    # pruning on it would wipe every seed and silently re-baseline.
+    if (ctx.projects_config or {}).get("projects"):
+        prune_pr_event_seeds(ctx.tracker_dir, {slug for _, slug, _ in enabled})
     due = []
     for project_name, repo_slug, review_cfg in enabled:
         interval = review_cfg["scan_interval_minutes"] * 60
@@ -356,7 +391,8 @@ def _due_repos(ctx: _ScanContext, force: bool) -> List[Tuple[str, str]]:
 def _fetch_all(due: List[Tuple[str, str]], config: dict):
     def _fetch(entry):
         project_name, repo_slug = entry
-        return project_name, repo_slug, _fetch_open_prs(repo_slug)
+        fetched_at = time.time()  # before the fetch: the seed must not postdate it
+        return project_name, repo_slug, _fetch_open_prs(repo_slug), fetched_at
 
     workers = min(get_github_parallel_workers(config), len(due))
     if workers <= 1:
@@ -389,9 +425,9 @@ def scan_pr_event_review_missions(
     from app.github_notification_tracker import mark_repo_scanned
 
     queued = 0
-    for project_name, repo_slug, prs in _fetch_all(due, config):
+    for project_name, repo_slug, prs, fetched_at in _fetch_all(due, config):
         if prs is None:
             continue  # fetch failed — leave un-marked so it retries next poll
         mark_repo_scanned(ctx.tracker_dir, _throttle_key(repo_slug))
-        queued += _process_repo(project_name, repo_slug, prs, ctx)
+        queued += _process_repo(project_name, repo_slug, prs, ctx, fetched_at)
     return queued

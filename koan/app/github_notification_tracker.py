@@ -130,15 +130,15 @@ def is_thread_tracked(instance_dir: str, thread_key: str) -> bool:
     return thread_key in data
 
 
-def track_thread(instance_dir: str, thread_key: str) -> None:
+def track_thread(instance_dir: str, thread_key: str) -> bool:
     """Record an assignment-notification thread key as processed.
 
     Uses an exclusive file lock for thread/process safety.
     Best-effort: file errors are swallowed rather than breaking the
-    notification pipeline.
+    notification pipeline. Returns False when the key could not be persisted.
     """
     if not thread_key:
-        return
+        return False
     try:
         from app.locked_file import locked_json_modify
 
@@ -150,6 +150,8 @@ def track_thread(instance_dir: str, thread_key: str) -> None:
         locked_json_modify(_threads_path(instance_dir), _update)
     except Exception as e:  # noqa: BLE001 — best-effort; must not break notification processing
         log.debug("track_thread: failed to record %s: %s", thread_key, e)
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -356,15 +358,21 @@ def get_pr_event_seeded_at(instance_dir: str, repo_slug: str) -> Optional[float]
     return float(ts) if isinstance(ts, (int, float)) else None
 
 
-def mark_pr_event_seeded(instance_dir: str, repo_slug: str) -> None:
-    """Record now as ``repo_slug``'s seed time, keeping an existing value."""
+def mark_pr_event_seeded(instance_dir: str, repo_slug: str,
+                         at: Optional[float] = None) -> bool:
+    """Record ``at`` (default now) as ``repo_slug``'s seed time.
+
+    An existing value is kept. Returns False when the seed could not be
+    persisted, so the caller can warn instead of claiming it seeded.
+    """
     if not repo_slug:
-        return
+        return False
+    seed_ts = time.time() if at is None else at
     try:
         from app.locked_file import locked_json_modify
 
         def _update(data):
-            data.setdefault(repo_slug, time.time())
+            data.setdefault(repo_slug, seed_ts)
 
         locked_json_modify(
             _pr_event_seed_path(instance_dir), _update,
@@ -372,6 +380,8 @@ def mark_pr_event_seeded(instance_dir: str, repo_slug: str) -> None:
         )
     except Exception as e:  # noqa: BLE001 — best-effort; must not break the scan
         log.debug("mark_pr_event_seeded: failed to record %s: %s", repo_slug, e)
+        return False
+    return True
 
 
 def prune_pr_event_seeds(instance_dir: str, keep: set) -> None:

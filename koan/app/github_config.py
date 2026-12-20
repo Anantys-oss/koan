@@ -319,11 +319,46 @@ _PR_EVENT_REVIEW_DEFAULTS = {
 }
 
 
-def _int_at_least(value, default: int, floor: int) -> int:
-    try:
-        return max(floor, int(value))
-    except (TypeError, ValueError):
-        return default
+_TRUE_WORDS = frozenset({"true", "yes", "on", "1"})
+_FALSE_WORDS = frozenset({"false", "no", "off", "0"})
+# (key, value) pairs already warned about: the resolver runs every poll.
+_warned_invalid_pr_event_review: set = set()
+
+
+def _warn_invalid_once(key: str, value, default) -> None:
+    marker = (key, repr(value))
+    if marker in _warned_invalid_pr_event_review:
+        return
+    _warned_invalid_pr_event_review.add(marker)
+    log.warning("github.pr_event_review.%s: invalid value %r, using default %r",
+                key, value, default)
+
+
+def _bool_or_default(key: str, value, default: bool) -> bool:
+    """Real booleans, or explicit true/false words; never truthiness.
+
+    ``bool("false")`` is True, so a quoted ``enabled: "false"`` would
+    silently turn the opt-in feature on.
+    """
+    if isinstance(value, bool):
+        return value
+    word = str(value).strip().lower() if isinstance(value, (str, int)) else None
+    if word in _TRUE_WORDS:
+        return True
+    if word in _FALSE_WORDS:
+        return False
+    _warn_invalid_once(key, value, default)
+    return default
+
+
+def _int_at_least(key: str, value, default: int, floor: int) -> int:
+    if not isinstance(value, bool):
+        try:
+            return max(floor, int(value))
+        except (TypeError, ValueError):
+            pass
+    _warn_invalid_once(key, value, default)
+    return default
 
 
 def get_pr_event_review_config(config: dict, project_name: Optional[str] = None,
@@ -341,13 +376,15 @@ def get_pr_event_review_config(config: dict, project_name: Optional[str] = None,
     if project_name and projects_config:
         from app.projects_config import get_project_github_pr_event_review
         merged.update(get_project_github_pr_event_review(projects_config, project_name))
-    return {
-        "enabled": bool(merged["enabled"]),
-        "on_push": bool(merged["on_push"]),
-        "include_drafts": bool(merged["include_drafts"]),
-        "max_per_cycle": _int_at_least(merged["max_per_cycle"], 3, 1),
-        "scan_interval_minutes": _int_at_least(merged["scan_interval_minutes"], 5, 0),
-    }
+    defaults = _PR_EVENT_REVIEW_DEFAULTS
+    resolved = {key: _bool_or_default(key, merged[key], defaults[key])
+                for key in ("enabled", "on_push", "include_drafts")}
+    resolved["max_per_cycle"] = _int_at_least(
+        "max_per_cycle", merged["max_per_cycle"], defaults["max_per_cycle"], 1)
+    resolved["scan_interval_minutes"] = _int_at_least(
+        "scan_interval_minutes", merged["scan_interval_minutes"],
+        defaults["scan_interval_minutes"], 0)
+    return resolved
 
 
 def get_pr_event_review_actions(review_cfg: dict) -> frozenset:
