@@ -6,7 +6,7 @@ waitress>=3.0.2
 textual>=8.2.8
 pytest-timeout>=2.4.0
 pytest-cov>=7.1.0
-pytest-xdist>=3.8.0
+pytest-xdist>=3.9.0
 
 # stdlib: sqlite3 (used by memory_db.py — FTS5 extension required for ranked
 # search; graceful fallback to JSONL when FTS5 unavailable)
