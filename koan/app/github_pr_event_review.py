@@ -48,6 +48,12 @@ from app.skills import SkillRegistry
 log = logging.getLogger(__name__)
 
 _PR_FIELDS = "number,url,headRefOid,headRefName,isDraft,author,labels,updatedAt"
+_PR_LIST_LIMIT = 100
+
+# Repos whose last fetch failed: warn once per failure streak, not every poll.
+_failing_repos: set = set()
+# Set once the "enabled but prerequisites missing" warning has been logged.
+_warned_missing_prereqs = False
 
 
 @dataclass(frozen=True)
@@ -77,7 +83,8 @@ def _fetch_open_prs(repo_slug: str) -> Optional[List[dict]]:
     """List open PRs of ``repo_slug``; ``None`` on any fetch failure.
 
     ``None`` (not ``[]``) leaves the repo un-throttled so a transient
-    failure retries on the next poll.
+    failure retries on the next poll. Most recently updated PRs come first,
+    so a push to an old PR in a repo with more than the limit still shows up.
     """
     from app.github import SSOAuthRequired, run_gh
     from app.github_notifications import _record_sso_failure
@@ -85,22 +92,37 @@ def _fetch_open_prs(repo_slug: str) -> Optional[List[dict]]:
     try:
         raw = run_gh(
             "pr", "list", "--repo", repo_slug, "--state", "open",
-            "--limit", "100", "--json", _PR_FIELDS, timeout=30,
+            "--search", "sort:updated-desc",
+            "--limit", str(_PR_LIST_LIMIT), "--json", _PR_FIELDS, timeout=30,
         )
     except SSOAuthRequired:
         _record_sso_failure(f"pr_event_review_scan {repo_slug}")
         return None
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-        log.debug("PR-event review: failed to list PRs for %s: %s", repo_slug, exc)
+        _log_fetch_failure(repo_slug, f"failed to list PRs: {exc}")
         return None
     try:
         prs = json.loads(raw) if raw else []
     except json.JSONDecodeError:
-        log.debug("PR-event review: invalid PR list JSON for %s", repo_slug)
+        _log_fetch_failure(repo_slug, "invalid PR list JSON")
         return None
     if not isinstance(prs, list):
+        _log_fetch_failure(repo_slug, "PR list JSON is not a list")
         return None
+    _failing_repos.discard(repo_slug)
+    if len(prs) >= _PR_LIST_LIMIT:
+        log.warning("PR-event review: %s has %d+ open PRs; only the %d most "
+                    "recently updated are scanned", repo_slug, _PR_LIST_LIMIT,
+                    _PR_LIST_LIMIT)
     return [pr for pr in prs if isinstance(pr, dict)]
+
+
+def _log_fetch_failure(repo_slug: str, detail: str) -> None:
+    """Warn on the first failure of a streak; debug while it persists."""
+    level = logging.DEBUG if repo_slug in _failing_repos else logging.WARNING
+    _failing_repos.add(repo_slug)
+    log.log(level, "PR-event review: %s for %s (retried every poll)",
+            detail, repo_slug)
 
 
 def _updated_ts(pr: dict) -> Optional[float]:
@@ -256,6 +278,9 @@ def _process_repo(project_name: str, repo_slug: str, prs: List[dict],
         if _deferred_or_handled(pr, repo_slug, key, ctx):
             continue
         if not check_user_permission(owner, repo, pr["author"]["login"], allowed):
+            # Also False on a permission-API error — the reason says so.
+            log.debug("PR-event review: skip %s#%s (author not authorized "
+                      "or permission check failed)", repo_slug, pr["number"])
             continue
         if _queue_pr_review(pr, project_name, repo_slug, key, ctx):
             queued += 1
@@ -268,6 +293,7 @@ def _build_context(projects_config: Optional[dict], config: dict,
     nickname = get_github_nickname(config)
     koan_root = os.environ.get("KOAN_ROOT", "")
     if not validate_command("review", registry) or not nickname or not koan_root:
+        _warn_missing_prereqs_once(projects_config, config)
         return None
     from app.config import get_branch_prefix, get_review_pause_label
 
@@ -282,6 +308,20 @@ def _build_context(projects_config: Optional[dict], config: dict,
         branch_prefix=get_branch_prefix(),
         pause_label=get_review_pause_label(),
     )
+
+
+def _warn_missing_prereqs_once(projects_config: Optional[dict],
+                               config: dict) -> None:
+    """Say why the scan is a no-op when some project enabled the feature."""
+    global _warned_missing_prereqs
+    if _warned_missing_prereqs:
+        return
+    if not any(get_pr_event_review_config(config, name, projects_config)["enabled"]
+               for name, _ in _project_review_scan_repos(projects_config)):
+        return
+    _warned_missing_prereqs = True
+    log.warning("PR-event review is enabled but inactive: it needs "
+                "github.nickname, KOAN_ROOT, and a GitHub-enabled /review skill")
 
 
 def _enabled_repos(ctx: _ScanContext) -> List[Tuple[str, str, dict]]:
