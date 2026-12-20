@@ -706,14 +706,14 @@ class TestMetadataColumns:
             "source_skill": "review",
             "tags": ["security", "auth"],
             "confidence": 0.9,
-            "expires_at": "2026-12-01T00:00:00Z",
+            "expires_at": "2099-01-01T00:00:00Z",
         })
         results = search_entries(conn, "koan", "JWT tokens validate", max_results=5)
         assert len(results) >= 1
         assert results[0]["source_skill"] == "review"
         assert results[0]["tags"] == ["security", "auth"]
         assert results[0]["confidence"] == 0.9
-        assert results[0]["expires_at"] == "2026-12-01T00:00:00Z"
+        assert results[0]["expires_at"] == "2099-01-01T00:00:00Z"
         conn.close()
 
     def test_insert_without_metadata_returns_defaults(self, instance_dir):
